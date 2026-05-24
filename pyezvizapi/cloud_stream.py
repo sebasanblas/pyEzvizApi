@@ -121,7 +121,7 @@ def get_cloud_stream_info(
     if not isinstance(resources, list) or not isinstance(vtms, dict):
         raise PyEzvizError("VTM pagelist response is missing resource metadata")
 
-    resource = _find_vtm_resource(resources, serial, channel=channel)
+    resource = _find_vtm_resource(resources, serial, channel=channel, vtms=vtms)
     if not isinstance(resource, dict):
         channel_text = f" channel {channel}" if channel is not None else ""
         raise PyEzvizError(f"Could not find VTM resource for serial {serial}{channel_text}")
@@ -241,6 +241,7 @@ def _find_vtm_resource(
     serial: str,
     *,
     channel: int | None,
+    vtms: dict[str, Any] | None = None,
 ) -> JsonDict | None:
     serial_resources = [
         item
@@ -248,9 +249,19 @@ def _find_vtm_resource(
         if isinstance(item, dict) and item.get("deviceSerial") == serial
     ]
     if channel is None:
+        resource_with_vtm = next(
+            (
+                cast(JsonDict, item)
+                for item in serial_resources
+                if isinstance(vtms, dict) and isinstance(vtms.get(item.get("resourceId")), dict)
+            ),
+            None,
+        )
+        if resource_with_vtm is not None:
+            return resource_with_vtm
         return cast(JsonDict, serial_resources[0]) if serial_resources else None
 
-    channel_text = str(channel)
+    channel_text = str(1 if channel == 0 else channel)
     return next(
         (
             cast(JsonDict, item)

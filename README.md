@@ -126,9 +126,15 @@ pyezvizapi stream proxy --serial ABC123 --channel 1 --listen-port 8558
 
 # Serve a decrypted local MPEG-TS URL for encrypted battery cameras
 pyezvizapi stream proxy --serial ABC123 --channel 1 --decrypt-video --listen-port 8558
+
+# Use a known camera verification/encryption key instead of querying EZVIZ
+pyezvizapi stream proxy --serial ABC123 --channel 1 --decrypt-video \
+  --key-file camera-key.txt --listen-port 8558
 ```
 
 The dump command captures one minute by default. Use `--duration 30s`, `--duration 2min`, or `--duration 0` for unlimited capture; `--max-packets` can still be used as an additional stop limit. MPEG-TS output requires FFmpeg and remuxes the camera payload with codec copy only; it does not transcode video or audio. The proxy serves `http://<host>:8558/<serial>.ts` by default. Each HTTP client opens a fresh VTM stream and remuxes it through FFmpeg. Keep the proxy bound to loopback unless you put it behind an authenticated reverse proxy or otherwise restrict access; the stream URL is not authenticated by `pyezvizapi`.
+
+For encrypted camera video, `stream dump` and `stream proxy` normally ask EZVIZ for the camera encrypt key. If that API path is blocked by account/share permissions, pass the camera verification/encryption code with `--key` or `--key-file`.
 
 ### cloud_videos
 

@@ -20,11 +20,11 @@ import sys
 from threading import Thread
 import time
 from typing import Any, BinaryIO, cast
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 from .camera import EzvizCamera
 from .client import EzvizClient
-from .cloud_stream import open_cloud_stream
+from .cloud_stream import get_cloud_stream_info, open_cloud_stream
 from .constants import BatteryCameraWorkMode, DefenseModeType, DeviceSwitchType
 from .exceptions import EzvizAuthVerificationCode, PyEzvizError
 from .light_bulb import EzvizLightBulb
@@ -54,6 +54,7 @@ class StreamProxyConfig:
     allow_encrypted: bool
     decrypt_video: bool
     decrypt_codec: str
+    decrypt_key: str | None
     max_packets: int | None
 
 
@@ -581,6 +582,39 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Experimental VTM cloud stream helpers",
     )
     subparsers_stream = parser_stream.add_subparsers(dest="stream_action")
+    parser_stream_info = subparsers_stream.add_parser(
+        "info",
+        help="Print VTM cloud endpoint metadata without opening the stream",
+    )
+    parser_stream_info.add_argument("--serial", required=True, help="camera SERIAL")
+    parser_stream_info.add_argument(
+        "--channel",
+        type=int,
+        default=None,
+        help="Camera channel/local index (default: first matching VTM resource)",
+    )
+    parser_stream_info.add_argument(
+        "--client-type",
+        type=int,
+        default=9,
+        help="VTM client type used in the ysproto URL (default: 9)",
+    )
+    parser_stream_info.add_argument(
+        "--token-index",
+        type=int,
+        default=0,
+        help="VTDU token index to use from /vtdutoken2 (default: 0)",
+    )
+    parser_stream_info.add_argument(
+        "--no-refresh-vtm",
+        action="store_true",
+        help="Use pagelist VTM metadata without refreshing via /v3/streaming/vtm",
+    )
+    parser_stream_info.add_argument(
+        "--show-token",
+        action="store_true",
+        help="Print the VTDU token inside the ysproto URL instead of redacting it",
+    )
     parser_stream_trace = subparsers_stream.add_parser(
         "trace",
         help="Trace sanitized VTM packet metadata for a camera",
@@ -705,6 +739,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser_stream_dump.add_argument(
+        "--key",
+        default=None,
+        help="Camera verification/encryption key to use with --decrypt-video",
+    )
+    parser_stream_dump.add_argument(
+        "--key-file",
+        default=None,
+        help="File containing the camera verification/encryption key for --decrypt-video",
+    )
+    parser_stream_dump.add_argument(
         "--decrypt-codec",
         choices=(
             "auto",
@@ -789,6 +833,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "Decrypt Hikvision/EZVIZ encrypted video NAL payloads with the "
             "camera encrypt key before remuxing (experimental)"
         ),
+    )
+    parser_stream_proxy.add_argument(
+        "--key",
+        default=None,
+        help="Camera verification/encryption key to use with --decrypt-video",
+    )
+    parser_stream_proxy.add_argument(
+        "--key-file",
+        default=None,
+        help="File containing the camera verification/encryption key for --decrypt-video",
     )
     parser_stream_proxy.add_argument(
         "--decrypt-codec",
@@ -1536,17 +1590,33 @@ def _decrypt_stream_payload_bytes(
     data: bytes,
     *,
     codec: str,
+    key: str | None = None,
 ) -> bytes:
     """Decrypt captured MPEG-PS stream bytes using the camera encrypt key."""
 
-    key = client.get_cam_key(serial, max_retries=1)
-    if not key:
+    decrypt_key = key or client.get_cam_key(serial, max_retries=1)
+    if not decrypt_key:
         raise PyEzvizError("Could not get camera encryption key")
     return decrypt_hikvision_ps_video(
         data,
-        str(key),
+        str(decrypt_key),
         nalu_header_size=_codec_nalu_header_size(codec),
     )
+
+
+def _stream_decrypt_key(args: argparse.Namespace) -> str | None:
+    """Return a user-supplied stream decrypt key, if configured."""
+
+    if getattr(args, "key", None) and getattr(args, "key_file", None):
+        raise PyEzvizError("Provide only one of --key or --key-file")
+    if getattr(args, "key", None):
+        return str(args.key)
+    if getattr(args, "key_file", None):
+        key = Path(args.key_file).read_text(encoding="utf-8").strip()
+        if not key:
+            raise PyEzvizError("--key-file is empty")
+        return key
+    return None
 
 
 def _codec_nalu_header_size(codec: str) -> int | None:
@@ -1613,13 +1683,14 @@ def _stream_payload_decryptor(
     serial: str,
     *,
     codec: str,
+    key: str | None = None,
 ) -> Callable[[bytes], bytes]:
     """Return a buffered MPEG-PS decryptor using the camera encrypt key."""
 
-    key = client.get_cam_key(serial, max_retries=1)
-    if not key:
+    decrypt_key = key or client.get_cam_key(serial, max_retries=1)
+    if not decrypt_key:
         raise PyEzvizError("Could not get camera encryption key")
-    return _BufferedStreamPayloadDecryptor(str(key), codec=codec)
+    return _BufferedStreamPayloadDecryptor(str(decrypt_key), codec=codec)
 
 
 def _remux_mpegps_bytes_to_mpegts(
@@ -1802,7 +1873,12 @@ def _handle_stream_proxy_get(
                 max_packets=config.max_packets,
                 allow_encrypted=config.allow_encrypted,
                 transform_payload=(
-                    _stream_payload_decryptor(client, config.serial, codec=config.decrypt_codec)
+                    _stream_payload_decryptor(
+                        client,
+                        config.serial,
+                        codec=config.decrypt_codec,
+                        key=config.decrypt_key,
+                    )
                     if config.decrypt_video
                     else None
                 ),
@@ -1833,6 +1909,7 @@ def _serve_stream_proxy(args: argparse.Namespace, client: EzvizClient) -> None:
         allow_encrypted=args.allow_encrypted,
         decrypt_video=args.decrypt_video,
         decrypt_codec=args.decrypt_codec,
+        decrypt_key=_stream_decrypt_key(args) if args.decrypt_video else None,
         max_packets=args.max_packets,
     )
 
@@ -1862,17 +1939,75 @@ def _serve_stream_proxy(args: argparse.Namespace, client: EzvizClient) -> None:
         server.server_close()
 
 
+def _redact_stream_url(stream_url: str) -> str:
+    """Return stream URL with the short-lived VTDU session token hidden."""
+
+    parsed = urlparse(stream_url)
+    query = urlencode(
+        [
+            (key, "REDACTED" if key.lower() == "ssn" else value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        ]
+    )
+    return urlunparse(parsed._replace(query=query))
+
+
+def _stream_info_summary(
+    info: dict[str, Any],
+    *,
+    show_token: bool = False,
+) -> dict[str, Any]:
+    """Return operator-facing VTM endpoint details."""
+
+    stream_url = str(info.get("stream_url", ""))
+    parsed = urlparse(stream_url)
+    vtm = info.get("vtm") if isinstance(info.get("vtm"), dict) else {}
+    resource = info.get("resource") if isinstance(info.get("resource"), dict) else {}
+    public_key = info.get("vtm_public_key")
+    return {
+        "serial": resource.get("deviceSerial"),
+        "channel": resource.get("localIndex"),
+        "host": parsed.hostname,
+        "port": parsed.port,
+        "scheme": parsed.scheme,
+        "externalIp": vtm.get("externalIp"),
+        "domain": vtm.get("domain"),
+        "internalIp": vtm.get("internalIp"),
+        "streamBizUrl": resource.get("streamBizUrl"),
+        "streamUrl": stream_url if show_token else _redact_stream_url(stream_url),
+        "vtduToken": info.get("vtdu_token") if show_token else "REDACTED",
+        "publicKeyVersion": getattr(public_key, "version", None),
+    }
+
+
 def _handle_stream(args: argparse.Namespace, client: EzvizClient) -> int:
     """Handle experimental stream helpers."""
 
-    if args.stream_action not in {"trace", "dump", "proxy"}:
+    if args.stream_action not in {"info", "trace", "dump", "proxy"}:
         _LOGGER.error("Action not implemented, try running with -h switch for help")
         return 2
+
+    if args.stream_action == "info":
+        info = get_cloud_stream_info(
+            client,
+            args.serial,
+            channel=args.channel,
+            client_type=args.client_type,
+            token_index=args.token_index,
+            refresh_vtm=not args.no_refresh_vtm,
+        )
+        summary = _stream_info_summary(info, show_token=args.show_token)
+        if args.json:
+            _write_json(summary)
+        else:
+            _write_table([summary], ["serial", "channel", "host", "port", "scheme", "streamUrl"])
+        return 0
 
     if args.stream_action == "proxy":
         _serve_stream_proxy(args, client)
         return 0
 
+    decrypt_key = _stream_decrypt_key(args) if args.stream_action == "dump" else None
     with open_cloud_stream(
         client,
         args.serial,
@@ -1901,6 +2036,7 @@ def _handle_stream(args: argparse.Namespace, client: EzvizClient) -> int:
                         args.serial,
                         payload,
                         codec=args.decrypt_codec,
+                        key=decrypt_key,
                     )
                     if args.format == "raw":
                         sys.stdout.buffer.write(payload)
@@ -1942,6 +2078,7 @@ def _handle_stream(args: argparse.Namespace, client: EzvizClient) -> int:
                             args.serial,
                             payload,
                             codec=args.decrypt_codec,
+                            key=decrypt_key,
                         )
                         if args.format == "raw":
                             output.write(payload)
